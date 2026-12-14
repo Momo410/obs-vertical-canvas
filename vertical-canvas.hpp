@@ -216,6 +216,7 @@ private:
 	bool stream_delay_preserve;
 
 	bool stream_advanced_settings;
+	uint32_t stream_fps_divisor = 1; // Momo build
 	int stream_audio_track;
 	std::string stream_encoder;
 	obs_data_t *stream_encoder_settings;

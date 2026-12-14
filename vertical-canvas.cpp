@@ -1332,6 +1332,9 @@ CanvasDock::CanvasDock(obs_data_t *settings, QWidget *parent)
 	stream_delay_preserve = obs_data_get_bool(settings, "stream_delay_preserve");
 
 	stream_advanced_settings = obs_data_get_bool(settings, "stream_advanced_settings");
+	stream_fps_divisor = (uint32_t)obs_data_get_int(settings, "stream_fps_divisor");
+	if (stream_fps_divisor < 1)
+		stream_fps_divisor = 1;
 	stream_audio_track = (int)obs_data_get_int(settings, "stream_audio_track");
 	stream_encoder = obs_data_get_string(settings, "stream_encoder");
 	stream_encoder_settings = obs_data_get_obj(settings, "stream_encoder_settings");
@@ -6617,6 +6620,8 @@ obs_encoder_t *CanvasDock::GetStreamVideoEncoder()
 	}
 	if (!obs_encoder_active(video_encoder)) {
 		obs_encoder_set_video(video_encoder, obs_canvas_get_video(canvas));
+		if (stream_advanced_settings && !useRecordEncoder) // Momo build: e.g. 60 fps canvas -> 30 fps stream
+			obs_encoder_set_frame_rate_divisor(video_encoder, stream_fps_divisor);
 	}
 	return video_encoder;
 }
@@ -7466,6 +7471,7 @@ obs_data_t *CanvasDock::SaveSettings()
 	obs_data_set_bool(save_data, "stream_delay_preserve", stream_delay_preserve);
 
 	obs_data_set_bool(save_data, "stream_advanced_settings", stream_advanced_settings);
+	obs_data_set_int(save_data, "stream_fps_divisor", stream_fps_divisor);
 	obs_data_set_int(save_data, "stream_audio_track", stream_audio_track);
 	obs_data_set_string(save_data, "stream_encoder", stream_encoder.c_str());
 	obs_data_set_obj(save_data, "stream_encoder_settings", stream_encoder_settings);
@@ -7718,6 +7724,11 @@ bool CanvasDock::ApplyRemoteSettings(obs_data_t *s, std::string &error)
 	}
 	if (has("stream_advanced_settings")) {
 		stream_advanced_settings = obs_data_get_bool(s, "stream_advanced_settings");
+		new_stream_video = true;
+	}
+	if (has("stream_fps_divisor")) {
+		auto dv = obs_data_get_int(s, "stream_fps_divisor");
+		stream_fps_divisor = (uint32_t)(dv < 1 ? 1 : (dv > 4 ? 4 : dv));
 		new_stream_video = true;
 	}
 	if (has("stream_encoder")) {
