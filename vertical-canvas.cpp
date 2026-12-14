@@ -1,3 +1,5 @@
+#include <QDockWidget>
+#include <QMainWindow>
 #include "vertical-canvas.hpp"
 
 #include <list>
@@ -674,6 +676,190 @@ void vendor_request_set_settings(obs_data_t *request_data, obs_data_t *response_
 	obs_data_set_bool(response_data, "success", ok);
 }
 
+// ---- Momo build: list and arrange OBS's docks over obs-websocket ----------
+static QDockWidget *momo_find_dock(QMainWindow *mw, const char *name)
+{
+	if (!name || !*name)
+		return nullptr;
+	const QString n = QString::fromUtf8(name);
+	const auto docks = mw->findChildren<QDockWidget *>();
+	for (auto d : docks)
+		if (d->objectName() == n)
+			return d;
+	for (auto d : docks)
+		if (d->windowTitle().compare(n, Qt::CaseInsensitive) == 0)
+			return d;
+	return nullptr;
+}
+
+static Qt::DockWidgetArea momo_area(const char *s)
+{
+	if (!s)
+		return Qt::NoDockWidgetArea;
+	if (!strcmp(s, "left"))
+		return Qt::LeftDockWidgetArea;
+	if (!strcmp(s, "right"))
+		return Qt::RightDockWidgetArea;
+	if (!strcmp(s, "top"))
+		return Qt::TopDockWidgetArea;
+	if (!strcmp(s, "bottom"))
+		return Qt::BottomDockWidgetArea;
+	return Qt::NoDockWidgetArea;
+}
+
+static const char *momo_area_name(Qt::DockWidgetArea a)
+{
+	switch (a) {
+	case Qt::LeftDockWidgetArea:
+		return "left";
+	case Qt::RightDockWidgetArea:
+		return "right";
+	case Qt::TopDockWidgetArea:
+		return "top";
+	case Qt::BottomDockWidgetArea:
+		return "bottom";
+	default:
+		return "none";
+	}
+}
+
+static Qt::Orientation momo_orient(obs_data_t *op)
+{
+	return strcmp(obs_data_get_string(op, "orientation"), "vertical") == 0 ? Qt::Vertical : Qt::Horizontal;
+}
+
+void vendor_request_list_docks(obs_data_t *, obs_data_t *response_data, void *)
+{
+	auto mw = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	auto arr = obs_data_array_create();
+	QMetaObject::invokeMethod(
+		mw,
+		[&] {
+			for (auto d : mw->findChildren<QDockWidget *>()) {
+				auto o = obs_data_create();
+				obs_data_set_string(o, "name", d->objectName().toUtf8().constData());
+				obs_data_set_string(o, "title", d->windowTitle().toUtf8().constData());
+				obs_data_set_bool(o, "visible", d->isVisible());
+				obs_data_set_bool(o, "floating", d->isFloating());
+				obs_data_set_string(o, "area", momo_area_name(mw->dockWidgetArea(d)));
+				obs_data_set_int(o, "x", d->x());
+				obs_data_set_int(o, "y", d->y());
+				obs_data_set_int(o, "w", d->width());
+				obs_data_set_int(o, "h", d->height());
+				obs_data_set_int(o, "tabbed_with", mw->tabifiedDockWidgets(d).size());
+				obs_data_array_push_back(arr, o);
+				obs_data_release(o);
+			}
+			obs_data_set_int(response_data, "window_w", mw->width());
+			obs_data_set_int(response_data, "window_h", mw->height());
+			obs_data_set_bool(response_data, "maximized", mw->isMaximized());
+			auto c = mw->centralWidget();
+			if (c) {
+				obs_data_set_int(response_data, "central_w", c->width());
+				obs_data_set_int(response_data, "central_h", c->height());
+			}
+		},
+		Qt::BlockingQueuedConnection);
+	obs_data_set_array(response_data, "docks", arr);
+	obs_data_array_release(arr);
+	obs_data_set_bool(response_data, "success", true);
+}
+
+/* ops, applied in order:
+   {op:"hide"|"show"|"raise", dock}
+   {op:"float", dock, floating:bool}
+   {op:"add", dock, area:"left|right|top|bottom", orientation}
+   {op:"split", dock, with, orientation}         -> `with` goes next to `dock`
+   {op:"tabify", dock, with}
+   {op:"resize", docks:[names], sizes:[ints], orientation}
+   {op:"corner", corner:"top_left|top_right|bottom_left|bottom_right", area}
+   {op:"maximize"} */
+void vendor_request_arrange_docks(obs_data_t *request_data, obs_data_t *response_data, void *)
+{
+	auto mw = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	auto ops = obs_data_get_array(request_data, "ops");
+	std::string log;
+	int failed = 0;
+	QMetaObject::invokeMethod(
+		mw,
+		[&] {
+			const size_t count = obs_data_array_count(ops);
+			for (size_t i = 0; i < count; i++) {
+				auto op = obs_data_array_item(ops, i);
+				const char *kind = obs_data_get_string(op, "op");
+				auto d = momo_find_dock(mw, obs_data_get_string(op, "dock"));
+				auto w = momo_find_dock(mw, obs_data_get_string(op, "with"));
+				bool ok = true;
+				if (!strcmp(kind, "maximize")) {
+					mw->showMaximized();
+				} else if (!strcmp(kind, "corner")) {
+					const char *c = obs_data_get_string(op, "corner");
+					Qt::Corner corner = !strcmp(c, "top_left")     ? Qt::TopLeftCorner
+							    : !strcmp(c, "top_right")  ? Qt::TopRightCorner
+							    : !strcmp(c, "bottom_left") ? Qt::BottomLeftCorner
+											: Qt::BottomRightCorner;
+					mw->setCorner(corner, momo_area(obs_data_get_string(op, "area")));
+				} else if (!strcmp(kind, "resize")) {
+					auto names = obs_data_get_array(op, "docks");
+					auto sizes = obs_data_get_array(op, "sizes");
+					QList<QDockWidget *> list;
+					QList<int> sz;
+					for (size_t k = 0; k < obs_data_array_count(names) && k < obs_data_array_count(sizes); k++) {
+						auto n = obs_data_array_item(names, k);
+						auto s = obs_data_array_item(sizes, k);
+						auto dd = momo_find_dock(mw, obs_data_get_string(n, "value"));
+						if (dd) {
+							list.append(dd);
+							sz.append((int)obs_data_get_int(s, "value"));
+						}
+						obs_data_release(n);
+						obs_data_release(s);
+					}
+					obs_data_array_release(names);
+					obs_data_array_release(sizes);
+					if (list.isEmpty())
+						ok = false;
+					else
+						mw->resizeDocks(list, sz, momo_orient(op));
+				} else if (!d) {
+					ok = false;
+				} else if (!strcmp(kind, "hide")) {
+					d->setVisible(false);
+				} else if (!strcmp(kind, "show")) {
+					d->setVisible(true);
+				} else if (!strcmp(kind, "raise")) {
+					d->raise();
+				} else if (!strcmp(kind, "float")) {
+					d->setFloating(obs_data_get_bool(op, "floating"));
+				} else if (!strcmp(kind, "add")) {
+					d->setFloating(false);
+					mw->addDockWidget(momo_area(obs_data_get_string(op, "area")), d, momo_orient(op));
+					d->setVisible(true);
+				} else if (!strcmp(kind, "split") && w) {
+					w->setFloating(false);
+					mw->splitDockWidget(d, w, momo_orient(op));
+					w->setVisible(true);
+				} else if (!strcmp(kind, "tabify") && w) {
+					w->setFloating(false);
+					mw->tabifyDockWidget(d, w);
+					w->setVisible(true);
+				} else {
+					ok = false;
+				}
+				if (!ok) {
+					failed++;
+					log += std::string("failed: ") + kind + " " + obs_data_get_string(op, "dock") + "\n";
+				}
+				obs_data_release(op);
+			}
+		},
+		Qt::BlockingQueuedConnection);
+	obs_data_array_release(ops);
+	obs_data_set_int(response_data, "failed", failed);
+	obs_data_set_string(response_data, "log", log.c_str());
+	obs_data_set_bool(response_data, "success", failed == 0);
+}
+
 void vendor_request_save_settings(obs_data_t *, obs_data_t *response_data, void *)
 {
 	if (canvas_docks.empty()) {
@@ -815,6 +1001,8 @@ void obs_module_post_load(void)
 	obs_websocket_vendor_register_request(vendor, "get_settings", vendor_request_get_settings, nullptr);
 	obs_websocket_vendor_register_request(vendor, "set_settings", vendor_request_set_settings, nullptr);
 	obs_websocket_vendor_register_request(vendor, "save_settings", vendor_request_save_settings, nullptr);
+	obs_websocket_vendor_register_request(vendor, "list_docks", vendor_request_list_docks, nullptr);
+	obs_websocket_vendor_register_request(vendor, "arrange_docks", vendor_request_arrange_docks, nullptr);
 }
 
 void obs_module_unload(void)
