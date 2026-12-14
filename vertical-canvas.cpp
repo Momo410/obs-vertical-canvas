@@ -618,6 +618,72 @@ void vendor_request_unpause_recording(obs_data_t *request_data, obs_data_t *resp
 	obs_data_set_bool(response_data, "success", false);
 }
 
+// ---- Momo build: read / change settings over obs-websocket ----------------
+static CanvasDock *find_dock(obs_data_t *request_data)
+{
+	const auto width = obs_data_get_int(request_data, "width");
+	const auto height = obs_data_get_int(request_data, "height");
+	for (const auto &it : canvas_docks) {
+		if ((width && it->GetCanvasWidth() != width) || (height && it->GetCanvasHeight() != height)) {
+			continue;
+		}
+		return it;
+	}
+	return nullptr;
+}
+
+void vendor_request_get_settings(obs_data_t *request_data, obs_data_t *response_data, void *)
+{
+	auto dock = find_dock(request_data);
+	if (!dock) {
+		obs_data_set_bool(response_data, "success", false);
+		return;
+	}
+	obs_data_t *s = nullptr;
+	QMetaObject::invokeMethod(dock, [&] { s = dock->GetRemoteSettings(); }, Qt::BlockingQueuedConnection);
+	obs_data_set_obj(response_data, "settings", s);
+	obs_data_release(s);
+	obs_data_set_bool(response_data, "success", true);
+}
+
+void vendor_request_set_settings(obs_data_t *request_data, obs_data_t *response_data, void *)
+{
+	auto dock = find_dock(request_data);
+	obs_data_t *settings = obs_data_get_obj(request_data, "settings");
+	if (!dock || !settings) {
+		obs_data_set_string(response_data, "error", dock ? "'settings' object not set" : "canvas not found");
+		obs_data_set_bool(response_data, "success", false);
+		obs_data_release(settings);
+		return;
+	}
+	bool ok = false;
+	std::string error;
+	QMetaObject::invokeMethod(
+		dock,
+		[&] {
+			ok = dock->ApplyRemoteSettings(settings, error);
+			if (ok) {
+				save_canvas();
+			}
+		},
+		Qt::BlockingQueuedConnection);
+	obs_data_release(settings);
+	if (!ok) {
+		obs_data_set_string(response_data, "error", error.c_str());
+	}
+	obs_data_set_bool(response_data, "success", ok);
+}
+
+void vendor_request_save_settings(obs_data_t *, obs_data_t *response_data, void *)
+{
+	if (canvas_docks.empty()) {
+		obs_data_set_bool(response_data, "success", false);
+		return;
+	}
+	QMetaObject::invokeMethod(canvas_docks.front(), [] { save_canvas(); }, Qt::BlockingQueuedConnection);
+	obs_data_set_bool(response_data, "success", true);
+}
+
 update_info_t *version_update_info = nullptr;
 
 bool version_info_downloaded(void *param, struct file_download_data *file)
@@ -643,7 +709,7 @@ bool obs_module_load(void)
 		return false;
 	}
 
-	blog(LOG_INFO, "[Vertical Canvas] loaded version %s", PROJECT_VERSION);
+	blog(LOG_INFO, "[Vertical Canvas] loaded version %s (Momo build)", PROJECT_VERSION);
 	obs_frontend_add_event_callback(frontend_event, nullptr);
 
 	obs_register_source(&audio_wrapper_source);
@@ -717,7 +783,8 @@ void obs_module_post_load(void)
 		url += pguid;
 	}
 
-	version_update_info = update_info_create_single("[Vertical Canvas]", "OBS", url.c_str(), version_info_downloaded, nullptr);
+	// Momo build: no update check, so OBS never offers to replace this build with the official one.
+	UNUSED_PARAMETER(version_info_downloaded);
 
 	if (!vendor) {
 		vendor = obs_websocket_register_vendor("aitum-vertical-canvas");
@@ -746,6 +813,9 @@ void obs_module_post_load(void)
 	obs_websocket_vendor_register_request(vendor, "add_chapter", vendor_request_add_chapter, nullptr);
 	obs_websocket_vendor_register_request(vendor, "pause_recording", vendor_request_pause_recording, nullptr);
 	obs_websocket_vendor_register_request(vendor, "unpause_recording", vendor_request_unpause_recording, nullptr);
+	obs_websocket_vendor_register_request(vendor, "get_settings", vendor_request_get_settings, nullptr);
+	obs_websocket_vendor_register_request(vendor, "set_settings", vendor_request_set_settings, nullptr);
+	obs_websocket_vendor_register_request(vendor, "save_settings", vendor_request_save_settings, nullptr);
 }
 
 void obs_module_unload(void)
@@ -7292,6 +7362,206 @@ obs_data_t *CanvasDock::SaveSettings()
 	obs_data_set_string(save_data, "transition", transitionsDock->transition->currentText().toUtf8().constData());
 
 	return save_data;
+}
+
+obs_data_t *CanvasDock::GetRemoteSettings()
+{
+	auto s = SaveSettings();
+	// Never hand stream keys or hotkey bindings out over the socket.
+	auto outs = obs_data_get_array(s, "stream_outputs");
+	auto clean = obs_data_array_create();
+	for (size_t i = 0; i < obs_data_array_count(outs); i++) {
+		auto o = obs_data_array_item(outs, i);
+		auto c = obs_data_create();
+		obs_data_set_string(c, "name", obs_data_get_string(o, "name"));
+		obs_data_set_string(c, "stream_server", obs_data_get_string(o, "stream_server"));
+		obs_data_set_bool(c, "enabled", obs_data_get_bool(o, "enabled"));
+		obs_data_set_bool(c, "has_key", strlen(obs_data_get_string(o, "stream_key")) > 0);
+		obs_data_array_push_back(clean, c);
+		obs_data_release(c);
+		obs_data_release(o);
+	}
+	obs_data_array_release(outs);
+	obs_data_set_array(s, "stream_outputs", clean);
+	obs_data_array_release(clean);
+	const char *drop[] = {"backtrack_hotkeys", "start_backtrack_hotkey", "stop_backtrack_hotkey", "start_virtual_cam_hotkey",
+			      "stop_virtual_cam_hotkey", "start_record_hotkey", "stop_record_hotkey", "start_stream_hotkey",
+			      "stop_stream_hotkey", "pause_hotkey", "unpause_hotkey", "show_preview_hotkey", "hide_preview_hotkey",
+			      "chapter_hotkey", "split_hotkey", "save_backtrack_hotkey", "transitions"};
+	for (auto k : drop) {
+		obs_data_erase(s, k);
+	}
+	obs_data_set_bool(s, "recording", RecordingActive());
+	obs_data_set_bool(s, "streaming", StreamingActive());
+	return s;
+}
+
+static void release_video_encoder(obs_output_t *output)
+{
+	if (!output || obs_output_active(output)) {
+		return;
+	}
+	auto old_enc = obs_output_get_video_encoder(output);
+	obs_output_set_video_encoder(output, nullptr);
+	obs_encoder_release(old_enc);
+}
+
+static void release_audio_encoders(obs_output_t *output)
+{
+	if (!output || obs_output_active(output)) {
+		return;
+	}
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
+		auto old_enc = obs_output_get_audio_encoder(output, i);
+		if (old_enc) {
+			obs_output_set_audio_encoder(output, nullptr, i);
+			obs_encoder_release(old_enc);
+		}
+	}
+}
+
+bool CanvasDock::ApplyRemoteSettings(obs_data_t *s, std::string &error)
+{
+	auto has = [&](const char *k) {
+		return obs_data_has_user_value(s, k);
+	};
+	const bool rec_busy = (recordOutput && obs_output_active(recordOutput)) || (replayOutput && obs_output_active(replayOutput));
+	const bool stream_busy = StreamingActive();
+	if (rec_busy && (has("width") || has("height") || has("record_encoder") || has("record_advanced_settings") ||
+			 has("record_encoder_settings") || has("record_audio_tracks") || has("file_format"))) {
+		error = "stop the vertical recording first";
+		return false;
+	}
+	if (stream_busy && (has("width") || has("height") || has("stream_encoder") || has("stream_advanced_settings") ||
+			    has("stream_encoder_settings") || has("stream_audio_track"))) {
+		error = "stop vertical streaming first";
+		return false;
+	}
+
+	if (has("width") || has("height")) {
+		uint32_t width = has("width") ? (uint32_t)obs_data_get_int(s, "width") : canvas_width;
+		uint32_t height = has("height") ? (uint32_t)obs_data_get_int(s, "height") : canvas_height;
+		if (width < 64 || height < 64 || width > 8192 || height > 8192) {
+			error = "width/height out of range";
+			return false;
+		}
+		if (width != canvas_width || height != canvas_height) {
+			blog(LOG_INFO, "[Vertical Canvas] resolution changed from %dx%d to %dx%d (websocket)", canvas_width,
+			     canvas_height, width, height);
+			canvas_width = width;
+			canvas_height = height;
+			obs_video_info ovi;
+			obs_get_video_info(&ovi);
+			ovi.base_width = width;
+			ovi.base_height = height;
+			ovi.output_width = width;
+			ovi.output_height = height;
+			obs_canvas_reset_video(canvas, &ovi);
+			auto t = obs_weak_source_get_source(source);
+			if (obs_source_get_type(t) == OBS_SOURCE_TYPE_TRANSITION) {
+				obs_transition_set_size(t, width, height);
+			}
+			obs_source_release(t);
+			LoadScenes();
+			ProfileChanged();
+		}
+	}
+
+	if (has("record_path"))
+		recordPath = obs_data_get_string(s, "record_path");
+	if (has("filename_formatting"))
+		filename_formatting = obs_data_get_string(s, "filename_formatting");
+	if (has("file_format"))
+		file_format = obs_data_get_string(s, "file_format");
+	if (has("recording_match_main"))
+		recordingMatchMain = obs_data_get_bool(s, "recording_match_main");
+	if (has("streaming_match_main"))
+		streamingMatchMain = obs_data_get_bool(s, "streaming_match_main");
+	if (has("max_size_mb"))
+		max_size_mb = (uint32_t)obs_data_get_int(s, "max_size_mb");
+	if (has("max_time_sec"))
+		max_time_sec = (uint32_t)obs_data_get_int(s, "max_time_sec");
+	if (has("draw_safe_areas"))
+		drawSafeAreas = obs_data_get_bool(s, "draw_safe_areas");
+
+	bool new_record_video = false;
+	if (has("record_video_bitrate")) {
+		recordVideoBitrate = (uint32_t)obs_data_get_int(s, "record_video_bitrate");
+		new_record_video = true;
+	}
+	if (has("record_advanced_settings")) {
+		record_advanced_settings = obs_data_get_bool(s, "record_advanced_settings");
+		new_record_video = true;
+	}
+	if (has("record_encoder")) {
+		record_encoder = obs_data_get_string(s, "record_encoder");
+		new_record_video = true;
+	}
+	if (has("record_encoder_settings")) {
+		auto rs = obs_data_get_obj(s, "record_encoder_settings");
+		obs_data_clear(record_encoder_settings);
+		obs_data_apply(record_encoder_settings, rs);
+		obs_data_release(rs);
+		new_record_video = true;
+	}
+	if (new_record_video) {
+		release_video_encoder(recordOutput);
+		release_video_encoder(replayOutput);
+	}
+
+	bool new_audio = false;
+	if (has("audio_bitrate")) {
+		audioBitrate = (uint32_t)obs_data_get_int(s, "audio_bitrate");
+		new_audio = true;
+	}
+	if (has("record_audio_tracks")) {
+		auto tracks = obs_data_get_int(s, "record_audio_tracks");
+		record_audio_tracks = tracks ? tracks : 1;
+		new_audio = true;
+	}
+	if (new_audio) {
+		release_audio_encoders(recordOutput);
+		release_audio_encoders(replayOutput);
+	}
+
+	bool new_stream_video = false;
+	if (has("streaming_video_bitrate")) {
+		streamingVideoBitrate = (uint32_t)obs_data_get_int(s, "streaming_video_bitrate");
+		new_stream_video = true;
+	}
+	if (has("stream_advanced_settings")) {
+		stream_advanced_settings = obs_data_get_bool(s, "stream_advanced_settings");
+		new_stream_video = true;
+	}
+	if (has("stream_encoder")) {
+		stream_encoder = obs_data_get_string(s, "stream_encoder");
+		new_stream_video = true;
+	}
+	if (has("stream_encoder_settings")) {
+		auto ss = obs_data_get_obj(s, "stream_encoder_settings");
+		obs_data_clear(stream_encoder_settings);
+		obs_data_apply(stream_encoder_settings, ss);
+		obs_data_release(ss);
+		new_stream_video = true;
+	}
+	if (has("stream_audio_track")) {
+		auto track = (int)obs_data_get_int(s, "stream_audio_track");
+		if (track >= 1 && track <= (int)MAX_AUDIO_MIXES && track != stream_audio_track) {
+			stream_audio_track = track;
+			for (auto it = streamOutputs.begin(); it != streamOutputs.end(); ++it) {
+				release_audio_encoders(it->output);
+			}
+		}
+	}
+	if (new_stream_video || new_audio) {
+		for (auto it = streamOutputs.begin(); it != streamOutputs.end(); ++it) {
+			if (new_stream_video)
+				release_video_encoder(it->output);
+			if (new_audio)
+				release_audio_encoders(it->output);
+		}
+	}
+	return true;
 }
 
 void CanvasDock::ClearScenes()

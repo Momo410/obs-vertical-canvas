@@ -472,6 +472,9 @@ public:
 	void DisableStreamSettings();
 
 	obs_data_t *SaveSettings();
+	// Momo build: settings over obs-websocket (no stream keys, no hotkeys)
+	obs_data_t *GetRemoteSettings();
+	bool ApplyRemoteSettings(obs_data_t *s, std::string &error);
 
 	obs_scene_t *GetCurrentScene();
 	std::vector<QString> GetScenes();
