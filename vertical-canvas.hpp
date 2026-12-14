@@ -216,6 +216,7 @@ private:
 	bool stream_delay_preserve;
 
 	bool stream_advanced_settings;
+	uint32_t stream_fps_divisor = 1; // Momo build
 	int stream_audio_track;
 	std::string stream_encoder;
 	obs_data_t *stream_encoder_settings;
@@ -472,6 +473,9 @@ public:
 	void DisableStreamSettings();
 
 	obs_data_t *SaveSettings();
+	// Momo build: settings over obs-websocket (no stream keys, no hotkeys)
+	obs_data_t *GetRemoteSettings();
+	bool ApplyRemoteSettings(obs_data_t *s, std::string &error);
 
 	obs_scene_t *GetCurrentScene();
 	std::vector<QString> GetScenes();

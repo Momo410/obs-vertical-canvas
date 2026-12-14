@@ -1,3 +1,5 @@
+#include <QDockWidget>
+#include <QMainWindow>
 #include "vertical-canvas.hpp"
 
 #include <list>
@@ -618,6 +620,256 @@ void vendor_request_unpause_recording(obs_data_t *request_data, obs_data_t *resp
 	obs_data_set_bool(response_data, "success", false);
 }
 
+// ---- Momo build: read / change settings over obs-websocket ----------------
+static CanvasDock *find_dock(obs_data_t *request_data)
+{
+	const auto width = obs_data_get_int(request_data, "width");
+	const auto height = obs_data_get_int(request_data, "height");
+	for (const auto &it : canvas_docks) {
+		if ((width && it->GetCanvasWidth() != width) || (height && it->GetCanvasHeight() != height)) {
+			continue;
+		}
+		return it;
+	}
+	return nullptr;
+}
+
+void vendor_request_get_settings(obs_data_t *request_data, obs_data_t *response_data, void *)
+{
+	auto dock = find_dock(request_data);
+	if (!dock) {
+		obs_data_set_bool(response_data, "success", false);
+		return;
+	}
+	obs_data_t *s = nullptr;
+	QMetaObject::invokeMethod(dock, [&] { s = dock->GetRemoteSettings(); }, Qt::BlockingQueuedConnection);
+	obs_data_set_obj(response_data, "settings", s);
+	obs_data_release(s);
+	obs_data_set_bool(response_data, "success", true);
+}
+
+void vendor_request_set_settings(obs_data_t *request_data, obs_data_t *response_data, void *)
+{
+	auto dock = find_dock(request_data);
+	obs_data_t *settings = obs_data_get_obj(request_data, "settings");
+	if (!dock || !settings) {
+		obs_data_set_string(response_data, "error", dock ? "'settings' object not set" : "canvas not found");
+		obs_data_set_bool(response_data, "success", false);
+		obs_data_release(settings);
+		return;
+	}
+	bool ok = false;
+	std::string error;
+	QMetaObject::invokeMethod(
+		dock,
+		[&] {
+			ok = dock->ApplyRemoteSettings(settings, error);
+			if (ok) {
+				save_canvas();
+			}
+		},
+		Qt::BlockingQueuedConnection);
+	obs_data_release(settings);
+	if (!ok) {
+		obs_data_set_string(response_data, "error", error.c_str());
+	}
+	obs_data_set_bool(response_data, "success", ok);
+}
+
+// ---- Momo build: list and arrange OBS's docks over obs-websocket ----------
+static QDockWidget *momo_find_dock(QMainWindow *mw, const char *name)
+{
+	if (!name || !*name)
+		return nullptr;
+	const QString n = QString::fromUtf8(name);
+	const auto docks = mw->findChildren<QDockWidget *>();
+	for (auto d : docks)
+		if (d->objectName() == n)
+			return d;
+	for (auto d : docks)
+		if (d->windowTitle().compare(n, Qt::CaseInsensitive) == 0)
+			return d;
+	return nullptr;
+}
+
+static Qt::DockWidgetArea momo_area(const char *s)
+{
+	if (!s)
+		return Qt::NoDockWidgetArea;
+	if (!strcmp(s, "left"))
+		return Qt::LeftDockWidgetArea;
+	if (!strcmp(s, "right"))
+		return Qt::RightDockWidgetArea;
+	if (!strcmp(s, "top"))
+		return Qt::TopDockWidgetArea;
+	if (!strcmp(s, "bottom"))
+		return Qt::BottomDockWidgetArea;
+	return Qt::NoDockWidgetArea;
+}
+
+static const char *momo_area_name(Qt::DockWidgetArea a)
+{
+	switch (a) {
+	case Qt::LeftDockWidgetArea:
+		return "left";
+	case Qt::RightDockWidgetArea:
+		return "right";
+	case Qt::TopDockWidgetArea:
+		return "top";
+	case Qt::BottomDockWidgetArea:
+		return "bottom";
+	default:
+		return "none";
+	}
+}
+
+static Qt::Orientation momo_orient(obs_data_t *op)
+{
+	return strcmp(obs_data_get_string(op, "orientation"), "vertical") == 0 ? Qt::Vertical : Qt::Horizontal;
+}
+
+void vendor_request_list_docks(obs_data_t *, obs_data_t *response_data, void *)
+{
+	auto mw = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	auto arr = obs_data_array_create();
+	QMetaObject::invokeMethod(
+		mw,
+		[&] {
+			for (auto d : mw->findChildren<QDockWidget *>()) {
+				auto o = obs_data_create();
+				obs_data_set_string(o, "name", d->objectName().toUtf8().constData());
+				obs_data_set_string(o, "title", d->windowTitle().toUtf8().constData());
+				obs_data_set_bool(o, "visible", d->isVisible());
+				obs_data_set_bool(o, "floating", d->isFloating());
+				obs_data_set_string(o, "area", momo_area_name(mw->dockWidgetArea(d)));
+				obs_data_set_int(o, "x", d->x());
+				obs_data_set_int(o, "y", d->y());
+				obs_data_set_int(o, "w", d->width());
+				obs_data_set_int(o, "h", d->height());
+				obs_data_set_int(o, "tabbed_with", mw->tabifiedDockWidgets(d).size());
+				obs_data_array_push_back(arr, o);
+				obs_data_release(o);
+			}
+			obs_data_set_int(response_data, "window_w", mw->width());
+			obs_data_set_int(response_data, "window_h", mw->height());
+			obs_data_set_bool(response_data, "maximized", mw->isMaximized());
+			auto c = mw->centralWidget();
+			if (c) {
+				obs_data_set_int(response_data, "central_w", c->width());
+				obs_data_set_int(response_data, "central_h", c->height());
+			}
+		},
+		Qt::BlockingQueuedConnection);
+	obs_data_set_array(response_data, "docks", arr);
+	obs_data_array_release(arr);
+	obs_data_set_bool(response_data, "success", true);
+}
+
+/* ops, applied in order:
+   {op:"hide"|"show"|"raise", dock}
+   {op:"float", dock, floating:bool}
+   {op:"add", dock, area:"left|right|top|bottom", orientation}
+   {op:"split", dock, with, orientation}         -> `with` goes next to `dock`
+   {op:"tabify", dock, with}
+   {op:"resize", docks:[names], sizes:[ints], orientation}
+   {op:"corner", corner:"top_left|top_right|bottom_left|bottom_right", area}
+   {op:"maximize"} */
+void vendor_request_arrange_docks(obs_data_t *request_data, obs_data_t *response_data, void *)
+{
+	auto mw = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	auto ops = obs_data_get_array(request_data, "ops");
+	std::string log;
+	int failed = 0;
+	QMetaObject::invokeMethod(
+		mw,
+		[&] {
+			const size_t count = obs_data_array_count(ops);
+			for (size_t i = 0; i < count; i++) {
+				auto op = obs_data_array_item(ops, i);
+				const char *kind = obs_data_get_string(op, "op");
+				auto d = momo_find_dock(mw, obs_data_get_string(op, "dock"));
+				auto w = momo_find_dock(mw, obs_data_get_string(op, "with"));
+				bool ok = true;
+				if (!strcmp(kind, "maximize")) {
+					mw->showMaximized();
+				} else if (!strcmp(kind, "corner")) {
+					const char *c = obs_data_get_string(op, "corner");
+					Qt::Corner corner = !strcmp(c, "top_left")     ? Qt::TopLeftCorner
+							    : !strcmp(c, "top_right")  ? Qt::TopRightCorner
+							    : !strcmp(c, "bottom_left") ? Qt::BottomLeftCorner
+											: Qt::BottomRightCorner;
+					mw->setCorner(corner, momo_area(obs_data_get_string(op, "area")));
+				} else if (!strcmp(kind, "resize")) {
+					auto names = obs_data_get_array(op, "docks");
+					auto sizes = obs_data_get_array(op, "sizes");
+					QList<QDockWidget *> list;
+					QList<int> sz;
+					for (size_t k = 0; k < obs_data_array_count(names) && k < obs_data_array_count(sizes); k++) {
+						auto n = obs_data_array_item(names, k);
+						auto s = obs_data_array_item(sizes, k);
+						auto dd = momo_find_dock(mw, obs_data_get_string(n, "value"));
+						if (dd) {
+							list.append(dd);
+							sz.append((int)obs_data_get_int(s, "value"));
+						}
+						obs_data_release(n);
+						obs_data_release(s);
+					}
+					obs_data_array_release(names);
+					obs_data_array_release(sizes);
+					if (list.isEmpty())
+						ok = false;
+					else
+						mw->resizeDocks(list, sz, momo_orient(op));
+				} else if (!d) {
+					ok = false;
+				} else if (!strcmp(kind, "hide")) {
+					d->setVisible(false);
+				} else if (!strcmp(kind, "show")) {
+					d->setVisible(true);
+				} else if (!strcmp(kind, "raise")) {
+					d->raise();
+				} else if (!strcmp(kind, "float")) {
+					d->setFloating(obs_data_get_bool(op, "floating"));
+				} else if (!strcmp(kind, "add")) {
+					d->setFloating(false);
+					mw->addDockWidget(momo_area(obs_data_get_string(op, "area")), d, momo_orient(op));
+					d->setVisible(true);
+				} else if (!strcmp(kind, "split") && w) {
+					w->setFloating(false);
+					mw->splitDockWidget(d, w, momo_orient(op));
+					w->setVisible(true);
+				} else if (!strcmp(kind, "tabify") && w) {
+					w->setFloating(false);
+					mw->tabifyDockWidget(d, w);
+					w->setVisible(true);
+				} else {
+					ok = false;
+				}
+				if (!ok) {
+					failed++;
+					log += std::string("failed: ") + kind + " " + obs_data_get_string(op, "dock") + "\n";
+				}
+				obs_data_release(op);
+			}
+		},
+		Qt::BlockingQueuedConnection);
+	obs_data_array_release(ops);
+	obs_data_set_int(response_data, "failed", failed);
+	obs_data_set_string(response_data, "log", log.c_str());
+	obs_data_set_bool(response_data, "success", failed == 0);
+}
+
+void vendor_request_save_settings(obs_data_t *, obs_data_t *response_data, void *)
+{
+	if (canvas_docks.empty()) {
+		obs_data_set_bool(response_data, "success", false);
+		return;
+	}
+	QMetaObject::invokeMethod(canvas_docks.front(), [] { save_canvas(); }, Qt::BlockingQueuedConnection);
+	obs_data_set_bool(response_data, "success", true);
+}
+
 update_info_t *version_update_info = nullptr;
 
 bool version_info_downloaded(void *param, struct file_download_data *file)
@@ -643,7 +895,7 @@ bool obs_module_load(void)
 		return false;
 	}
 
-	blog(LOG_INFO, "[Vertical Canvas] loaded version %s", PROJECT_VERSION);
+	blog(LOG_INFO, "[Vertical Canvas] loaded version %s (Momo build)", PROJECT_VERSION);
 	obs_frontend_add_event_callback(frontend_event, nullptr);
 
 	obs_register_source(&audio_wrapper_source);
@@ -717,7 +969,7 @@ void obs_module_post_load(void)
 		url += pguid;
 	}
 
-	version_update_info = update_info_create_single("[Vertical Canvas]", "OBS", url.c_str(), version_info_downloaded, nullptr);
+	// Momo build: no update check, so OBS never offers to replace this build with the official one.
 
 	if (!vendor) {
 		vendor = obs_websocket_register_vendor("aitum-vertical-canvas");
@@ -746,6 +998,11 @@ void obs_module_post_load(void)
 	obs_websocket_vendor_register_request(vendor, "add_chapter", vendor_request_add_chapter, nullptr);
 	obs_websocket_vendor_register_request(vendor, "pause_recording", vendor_request_pause_recording, nullptr);
 	obs_websocket_vendor_register_request(vendor, "unpause_recording", vendor_request_unpause_recording, nullptr);
+	obs_websocket_vendor_register_request(vendor, "get_settings", vendor_request_get_settings, nullptr);
+	obs_websocket_vendor_register_request(vendor, "set_settings", vendor_request_set_settings, nullptr);
+	obs_websocket_vendor_register_request(vendor, "save_settings", vendor_request_save_settings, nullptr);
+	obs_websocket_vendor_register_request(vendor, "list_docks", vendor_request_list_docks, nullptr);
+	obs_websocket_vendor_register_request(vendor, "arrange_docks", vendor_request_arrange_docks, nullptr);
 }
 
 void obs_module_unload(void)
@@ -1075,6 +1332,9 @@ CanvasDock::CanvasDock(obs_data_t *settings, QWidget *parent)
 	stream_delay_preserve = obs_data_get_bool(settings, "stream_delay_preserve");
 
 	stream_advanced_settings = obs_data_get_bool(settings, "stream_advanced_settings");
+	stream_fps_divisor = (uint32_t)obs_data_get_int(settings, "stream_fps_divisor");
+	if (stream_fps_divisor < 1)
+		stream_fps_divisor = 1;
 	stream_audio_track = (int)obs_data_get_int(settings, "stream_audio_track");
 	stream_encoder = obs_data_get_string(settings, "stream_encoder");
 	stream_encoder_settings = obs_data_get_obj(settings, "stream_encoder_settings");
@@ -6360,6 +6620,8 @@ obs_encoder_t *CanvasDock::GetStreamVideoEncoder()
 	}
 	if (!obs_encoder_active(video_encoder)) {
 		obs_encoder_set_video(video_encoder, obs_canvas_get_video(canvas));
+		if (stream_advanced_settings && !useRecordEncoder) // Momo build: e.g. 60 fps canvas -> 30 fps stream
+			obs_encoder_set_frame_rate_divisor(video_encoder, stream_fps_divisor);
 	}
 	return video_encoder;
 }
@@ -7209,6 +7471,7 @@ obs_data_t *CanvasDock::SaveSettings()
 	obs_data_set_bool(save_data, "stream_delay_preserve", stream_delay_preserve);
 
 	obs_data_set_bool(save_data, "stream_advanced_settings", stream_advanced_settings);
+	obs_data_set_int(save_data, "stream_fps_divisor", stream_fps_divisor);
 	obs_data_set_int(save_data, "stream_audio_track", stream_audio_track);
 	obs_data_set_string(save_data, "stream_encoder", stream_encoder.c_str());
 	obs_data_set_obj(save_data, "stream_encoder_settings", stream_encoder_settings);
@@ -7292,6 +7555,211 @@ obs_data_t *CanvasDock::SaveSettings()
 	obs_data_set_string(save_data, "transition", transitionsDock->transition->currentText().toUtf8().constData());
 
 	return save_data;
+}
+
+obs_data_t *CanvasDock::GetRemoteSettings()
+{
+	auto s = SaveSettings();
+	// Never hand stream keys or hotkey bindings out over the socket.
+	auto outs = obs_data_get_array(s, "stream_outputs");
+	auto clean = obs_data_array_create();
+	for (size_t i = 0; i < obs_data_array_count(outs); i++) {
+		auto o = obs_data_array_item(outs, i);
+		auto c = obs_data_create();
+		obs_data_set_string(c, "name", obs_data_get_string(o, "name"));
+		obs_data_set_string(c, "stream_server", obs_data_get_string(o, "stream_server"));
+		obs_data_set_bool(c, "enabled", obs_data_get_bool(o, "enabled"));
+		obs_data_set_bool(c, "has_key", strlen(obs_data_get_string(o, "stream_key")) > 0);
+		obs_data_array_push_back(clean, c);
+		obs_data_release(c);
+		obs_data_release(o);
+	}
+	obs_data_array_release(outs);
+	obs_data_set_array(s, "stream_outputs", clean);
+	obs_data_array_release(clean);
+	const char *drop[] = {"backtrack_hotkeys", "start_backtrack_hotkey", "stop_backtrack_hotkey", "start_virtual_cam_hotkey",
+			      "stop_virtual_cam_hotkey", "start_record_hotkey", "stop_record_hotkey", "start_stream_hotkey",
+			      "stop_stream_hotkey", "pause_hotkey", "unpause_hotkey", "show_preview_hotkey", "hide_preview_hotkey",
+			      "chapter_hotkey", "split_hotkey", "save_backtrack_hotkey", "transitions"};
+	for (auto k : drop) {
+		obs_data_erase(s, k);
+	}
+	obs_data_set_bool(s, "recording", RecordingActive());
+	obs_data_set_bool(s, "streaming", StreamingActive());
+	return s;
+}
+
+static void release_video_encoder(obs_output_t *output)
+{
+	if (!output || obs_output_active(output)) {
+		return;
+	}
+	auto old_enc = obs_output_get_video_encoder(output);
+	obs_output_set_video_encoder(output, nullptr);
+	obs_encoder_release(old_enc);
+}
+
+static void release_audio_encoders(obs_output_t *output)
+{
+	if (!output || obs_output_active(output)) {
+		return;
+	}
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
+		auto old_enc = obs_output_get_audio_encoder(output, i);
+		if (old_enc) {
+			obs_output_set_audio_encoder(output, nullptr, i);
+			obs_encoder_release(old_enc);
+		}
+	}
+}
+
+bool CanvasDock::ApplyRemoteSettings(obs_data_t *s, std::string &error)
+{
+	auto has = [&](const char *k) {
+		return obs_data_has_user_value(s, k);
+	};
+	const bool rec_busy = (recordOutput && obs_output_active(recordOutput)) || (replayOutput && obs_output_active(replayOutput));
+	const bool stream_busy = StreamingActive();
+	if (rec_busy && (has("width") || has("height") || has("record_encoder") || has("record_advanced_settings") ||
+			 has("record_encoder_settings") || has("record_audio_tracks") || has("file_format"))) {
+		error = "stop the vertical recording first";
+		return false;
+	}
+	if (stream_busy && (has("width") || has("height") || has("stream_encoder") || has("stream_advanced_settings") ||
+			    has("stream_encoder_settings") || has("stream_audio_track"))) {
+		error = "stop vertical streaming first";
+		return false;
+	}
+
+	if (has("width") || has("height")) {
+		uint32_t width = has("width") ? (uint32_t)obs_data_get_int(s, "width") : canvas_width;
+		uint32_t height = has("height") ? (uint32_t)obs_data_get_int(s, "height") : canvas_height;
+		if (width < 64 || height < 64 || width > 8192 || height > 8192) {
+			error = "width/height out of range";
+			return false;
+		}
+		if (width != canvas_width || height != canvas_height) {
+			blog(LOG_INFO, "[Vertical Canvas] resolution changed from %dx%d to %dx%d (websocket)", canvas_width,
+			     canvas_height, width, height);
+			canvas_width = width;
+			canvas_height = height;
+			obs_video_info ovi;
+			obs_get_video_info(&ovi);
+			ovi.base_width = width;
+			ovi.base_height = height;
+			ovi.output_width = width;
+			ovi.output_height = height;
+			obs_canvas_reset_video(canvas, &ovi);
+			auto t = obs_weak_source_get_source(source);
+			if (obs_source_get_type(t) == OBS_SOURCE_TYPE_TRANSITION) {
+				obs_transition_set_size(t, width, height);
+			}
+			obs_source_release(t);
+			LoadScenes();
+			ProfileChanged();
+		}
+	}
+
+	if (has("record_path"))
+		recordPath = obs_data_get_string(s, "record_path");
+	if (has("filename_formatting"))
+		filename_formatting = obs_data_get_string(s, "filename_formatting");
+	if (has("file_format"))
+		file_format = obs_data_get_string(s, "file_format");
+	if (has("recording_match_main"))
+		recordingMatchMain = obs_data_get_bool(s, "recording_match_main");
+	if (has("streaming_match_main"))
+		streamingMatchMain = obs_data_get_bool(s, "streaming_match_main");
+	if (has("max_size_mb"))
+		max_size_mb = (uint32_t)obs_data_get_int(s, "max_size_mb");
+	if (has("max_time_sec"))
+		max_time_sec = (uint32_t)obs_data_get_int(s, "max_time_sec");
+	if (has("draw_safe_areas"))
+		drawSafeAreas = obs_data_get_bool(s, "draw_safe_areas");
+
+	bool new_record_video = false;
+	if (has("record_video_bitrate")) {
+		recordVideoBitrate = (uint32_t)obs_data_get_int(s, "record_video_bitrate");
+		new_record_video = true;
+	}
+	if (has("record_advanced_settings")) {
+		record_advanced_settings = obs_data_get_bool(s, "record_advanced_settings");
+		new_record_video = true;
+	}
+	if (has("record_encoder")) {
+		record_encoder = obs_data_get_string(s, "record_encoder");
+		new_record_video = true;
+	}
+	if (has("record_encoder_settings")) {
+		auto rs = obs_data_get_obj(s, "record_encoder_settings");
+		obs_data_clear(record_encoder_settings);
+		obs_data_apply(record_encoder_settings, rs);
+		obs_data_release(rs);
+		new_record_video = true;
+	}
+	if (new_record_video) {
+		release_video_encoder(recordOutput);
+		release_video_encoder(replayOutput);
+	}
+
+	bool new_audio = false;
+	if (has("audio_bitrate")) {
+		audioBitrate = (uint32_t)obs_data_get_int(s, "audio_bitrate");
+		new_audio = true;
+	}
+	if (has("record_audio_tracks")) {
+		auto tracks = obs_data_get_int(s, "record_audio_tracks");
+		record_audio_tracks = tracks ? tracks : 1;
+		new_audio = true;
+	}
+	if (new_audio) {
+		release_audio_encoders(recordOutput);
+		release_audio_encoders(replayOutput);
+	}
+
+	bool new_stream_video = false;
+	if (has("streaming_video_bitrate")) {
+		streamingVideoBitrate = (uint32_t)obs_data_get_int(s, "streaming_video_bitrate");
+		new_stream_video = true;
+	}
+	if (has("stream_advanced_settings")) {
+		stream_advanced_settings = obs_data_get_bool(s, "stream_advanced_settings");
+		new_stream_video = true;
+	}
+	if (has("stream_fps_divisor")) {
+		auto dv = obs_data_get_int(s, "stream_fps_divisor");
+		stream_fps_divisor = (uint32_t)(dv < 1 ? 1 : (dv > 4 ? 4 : dv));
+		new_stream_video = true;
+	}
+	if (has("stream_encoder")) {
+		stream_encoder = obs_data_get_string(s, "stream_encoder");
+		new_stream_video = true;
+	}
+	if (has("stream_encoder_settings")) {
+		auto ss = obs_data_get_obj(s, "stream_encoder_settings");
+		obs_data_clear(stream_encoder_settings);
+		obs_data_apply(stream_encoder_settings, ss);
+		obs_data_release(ss);
+		new_stream_video = true;
+	}
+	if (has("stream_audio_track")) {
+		auto track = (int)obs_data_get_int(s, "stream_audio_track");
+		if (track >= 1 && track <= (int)MAX_AUDIO_MIXES && track != stream_audio_track) {
+			stream_audio_track = track;
+			for (auto it = streamOutputs.begin(); it != streamOutputs.end(); ++it) {
+				release_audio_encoders(it->output);
+			}
+		}
+	}
+	if (new_stream_video || new_audio) {
+		for (auto it = streamOutputs.begin(); it != streamOutputs.end(); ++it) {
+			if (new_stream_video)
+				release_video_encoder(it->output);
+			if (new_audio)
+				release_audio_encoders(it->output);
+		}
+	}
+	return true;
 }
 
 void CanvasDock::ClearScenes()
