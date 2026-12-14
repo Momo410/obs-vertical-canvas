@@ -784,7 +784,6 @@ void obs_module_post_load(void)
 	}
 
 	// Momo build: no update check, so OBS never offers to replace this build with the official one.
-	UNUSED_PARAMETER(version_info_downloaded);
 
 	if (!vendor) {
 		vendor = obs_websocket_register_vendor("aitum-vertical-canvas");
